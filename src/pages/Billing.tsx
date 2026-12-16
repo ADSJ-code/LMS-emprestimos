@@ -14,7 +14,7 @@ import { saveAs } from 'file-saver';
 import { generateContractPDF, generatePromissoryPDF } from '../utils/generatePDF';
 import Layout from '../components/Layout';
 import Modal from '../components/Modal';
-import { calculateOverdueValue, formatMoney, calculateRealBalance, calculateInstallmentBreakdown, calculateCapitalBalance } from '../utils/finance';
+import { calculateOverdueValue, formatMoney, calculateRealBalance, calculateInstallmentBreakdown, calculateCapitalBalance, getPeriodicOverdueSummary, advanceDueDateByCycles } from '../utils/finance';
 import { loanService, clientService, affiliateService, settingsService, Loan, Client, PaymentRecord, Affiliate } from '../services/api';
 
 interface LoanExtended extends Loan {
@@ -1661,47 +1661,39 @@ const Billing = () => {
                  updatedLoan.nextDue = `${nextYear}-${String(nextMonth + 1).padStart(2, '0')}-${String(originalDay).padStart(2, '0')}`;
                  updatedLoan.agreementValue = 0;
              } else {
-                 // 🚀 FIX FUSO HORÁRIO: Força a leitura exata do Ano, Mês e Dia
-                 const [y, m, d] = updatedLoan.nextDue.split('T')[0].split('-').map(Number);
-                 const currentDue = new Date(y, m - 1, d);
-                 
-                 // 🚀 FIX BUG FREQUÊNCIA: Garante o fallback seguro caso o dado antigo esteja corrompido
                  const safeFreq = updatedLoan.frequency || 'MENSAL';
-                 
-                 // Avanço exato e linear de 1 único ciclo (Removemos o While que engolia atrasos acumulados)
-                 if (safeFreq === 'SEMANAL') {
-                     currentDue.setDate(currentDue.getDate() + 7);
-                 } else if (safeFreq === 'DIARIO') {
-                     currentDue.setDate(currentDue.getDate() + 1);
-                 } else {
-                     // Lógica de avanço mensal mantendo o dia original
-                     currentDue.setMonth(currentDue.getMonth() + 1);
-                 }
-   
-   const nextY = currentDue.getFullYear();
-   const nextM = String(currentDue.getMonth() + 1).padStart(2, '0');
-   const nextD = String(currentDue.getDate()).padStart(2, '0');
-   
-   updatedLoan.nextDue = `${nextY}-${nextM}-${nextD}`;
-             }
-             
-             // 🚀 CORREÇÃO DO AVANÇO DE PARCELA (EFEITO LILIAN)
-             if (!isSimple) {
-                 if (isRollover) {
-                     noteText += " [ROLAGEM DE DÍVIDA]";
-                 } else {
-                     updatedLoan.installments = (updatedLoan.installments || 0) - 1;
-                     
-                     if (balance > 0.10 && updatedLoan.installments <= 0) {
-                         updatedLoan.installments = 1; 
-                     } else if (balance <= 0.10 && updatedLoan.installments <= 0) {
-                         updatedLoan.status = 'Quitado';
-                         updatedLoan.installments = 0;
+                 const isPeriodic = safeFreq === 'SEMANAL' || safeFreq === 'DIARIO';
+                 const unitRequired = isSimple ? expectedInterest : parseVal(selectedLoan.installmentValue);
+                 const rawCycles = (isPeriodic && unitRequired > 0)
+                     ? Math.floor((totalAccumulatedInCycle + 0.10) / unitRequired)
+                     : 1;
+                 const cyclesPaid = isPeriodic
+                     ? (isSimple ? Math.max(1, rawCycles) : Math.min(Math.max(1, rawCycles), Math.max(1, updatedLoan.installments || 1)))
+                     : 1;
+
+                 updatedLoan.nextDue = advanceDueDateByCycles(updatedLoan.nextDue, safeFreq, cyclesPaid);
+
+                 if (!isSimple) {
+                     if (isRollover && !isPeriodic) {
+                         noteText += " [ROLAGEM DE DÍVIDA]";
+                     } else {
+                         updatedLoan.installments = (updatedLoan.installments || 0) - cyclesPaid;
+
+                         if (balance > 0.10 && updatedLoan.installments <= 0) {
+                             updatedLoan.installments = 1;
+                         } else if (balance <= 0.10 && updatedLoan.installments <= 0) {
+                             updatedLoan.status = 'Quitado';
+                             updatedLoan.installments = 0;
+                         }
+                         noteText += cyclesPaid > 1
+                             ? ` [BAIXA MÚLTIPLA: ${cyclesPaid} PARCELAS] [CICLO COMPLETADO]`
+                             : " [CICLO COMPLETADO]";
                      }
-                     noteText += " [CICLO COMPLETADO]";
+                 } else {
+                     noteText += cyclesPaid > 1
+                         ? ` [BAIXA MÚLTIPLA: ${cyclesPaid} CICLOS] [CICLO COMPLETADO]`
+                         : " [CICLO COMPLETADO]";
                  }
-             } else {
-                 noteText += " [CICLO COMPLETADO]";
              }
         } else {
              updatedLoan.nextDue = originalDueStr;
@@ -1821,7 +1813,9 @@ const Billing = () => {
                  const cyclesPaidBeforeThis = history.filter(h => h.note?.includes('[CICLO COMPLETADO]') && h.date !== lastEntry.date).length;
                  updatedLoan.installments = Math.max(1, originalInstallments - cyclesPaidBeforeThis);
             } else if (lastEntry.note?.includes('[CICLO COMPLETADO]')) {
-                 updatedLoan.installments += 1;
+                 const multiMatch = lastEntry.note.match(/\[BAIXA MÚLTIPLA:\s*(\d+)\s*PARCELAS\]/);
+                 const restoredCycles = multiMatch ? parseInt(multiMatch[1], 10) : 1;
+                 updatedLoan.installments += restoredCycles;
             }
         }
 
@@ -1965,29 +1959,39 @@ const handleOpenEditContract = (loan: Loan) => {
       // 🚀 TRAVA DO INFINITO: Garante que o divisor será no mínimo 1
       const numInst = isSimple ? 1 : Math.max(1, (parseInt(editContractData.installments) || selectedLoan.installments));
       
-      // 🚀 MATEMÁTICA BLINDADA: O sistema recalcula o valor exato da parcela na hora de salvar usando o SALDO DEVEDOR!
-      let newInstallmentValue = 0;
-      let periodRate = newInterestRate / 100;
-      // 🚀 FIX: Usa a frequência selecionada na edição em vez da original presa no banco
       const currentFreq = editContractData.frequency || selectedLoan.frequency || 'MENSAL';
-      if (currentFreq === 'SEMANAL') periodRate = periodRate / 4;
-      else if (currentFreq === 'DIARIO') periodRate = periodRate / 30;
+      const baseCalculationAmount = newAmount;
+      const explicitInstallment = parseFloat(editContractData.installmentValue);
 
-      // 🚀 FIX: Usa sempre o novo Valor Bruto preenchido na tela para calcular a parcela!
-      const baseCalculationAmount = newAmount; 
-
-      if (isSimple) {
-          newInstallmentValue = baseCalculationAmount * periodRate;
+      let newInstallmentValue = 0;
+      if (!isNaN(explicitInstallment) && explicitInstallment > 0) {
+          // Respeita o valor explícito exibido/digitado no campo VALOR PARCELA (R$)
+          newInstallmentValue = Math.round(explicitInstallment * 100) / 100;
       } else {
-          if (periodRate === 0) newInstallmentValue = baseCalculationAmount / numInst;
-          else newInstallmentValue = baseCalculationAmount * ((periodRate * Math.pow(1 + periodRate, numInst)) / (Math.pow(1 + periodRate, numInst) - 1));
+          let periodRate = newInterestRate / 100;
+          if (currentFreq === 'SEMANAL') periodRate = periodRate / 4;
+          else if (currentFreq === 'DIARIO') periodRate = periodRate / 30;
+
+          if (isSimple) {
+              newInstallmentValue = baseCalculationAmount * periodRate;
+          } else {
+              if (periodRate === 0) newInstallmentValue = baseCalculationAmount / numInst;
+              else newInstallmentValue = baseCalculationAmount * ((periodRate * Math.pow(1 + periodRate, numInst)) / (Math.pow(1 + periodRate, numInst) - 1));
+          }
+          newInstallmentValue = Math.round(newInstallmentValue * 100) / 100;
       }
-      
-      newInstallmentValue = Math.round(newInstallmentValue * 100) / 100;
 
       let newProjectedProfit = selectedLoan.projectedProfit;
       if (!isSimple) {
-          newProjectedProfit = Math.max(0, (newInstallmentValue * numInst) - baseCalculationAmount);
+          const completedCycles = (selectedLoan.history || []).reduce((acc: number, h: any) => {
+              if (h.note?.includes('[CICLO COMPLETADO]') || h.note?.includes('[QUITAÇÃO TOTAL]')) {
+                  const multiMatch = h.note.match(/\[BAIXA MÚLTIPLA:\s*(\d+)\s*PARCELAS\]/);
+                  return acc + (multiMatch ? parseInt(multiMatch[1], 10) : 1);
+              }
+              return acc;
+          }, 0);
+          const totalOriginalInstallments = numInst + completedCycles;
+          newProjectedProfit = Math.max(0, (newInstallmentValue * totalOriginalInstallments) - baseCalculationAmount);
       }
 
       // 🚀 FIX: Limpa e prepara as fatias editadas garantindo que são números válidos
@@ -2156,7 +2160,8 @@ const handleOpenEditContract = (loan: Loan) => {
   
   const closeLoanFlow = () => {
       setLoanFlowStep('closed');
-      setFormData({ 
+      setExactInterest(null);
+      setFormData({
         manualID: '', isMigration: false, 
         initialPaidCapital: '', initialPaidInterest: '',
         manualInstallmentCapital: '', manualInstallmentInterest: '',
@@ -3054,8 +3059,13 @@ const handleFinalSave = async (e: React.FormEvent) => {
                     }
                     displayTotal = totalSlicesCalc;
                     if (firstOverdueSliceDate) bannerDateStr = firstOverdueSliceDate;
-                }else if (status === 'Atrasado') {
-                    displayTotal = calculateOverdueValue(breakdown.total, selectedLoan.nextDue, 'Atrasado', Number(selectedLoan.fineRate || 0), Number(selectedLoan.moraInterestRate || 0), selectedLoan.amount);
+                } else if (status === 'Atrasado') {
+                    const pSummary = getPeriodicOverdueSummary(selectedLoan);
+                    if (pSummary.isPeriodic && pSummary.overdueCount > 1) {
+                        displayTotal = pSummary.accumulatedTotalWithPenalty;
+                    } else {
+                        displayTotal = calculateOverdueValue(breakdown.total, selectedLoan.nextDue, 'Atrasado', Number(selectedLoan.fineRate || 0), Number(selectedLoan.moraInterestRate || 0), selectedLoan.amount);
+                    }
                 }
 
                 const showAtraso = (slices.length > 0) ? isFatiaAtrasada : (status === 'Atrasado');
@@ -3321,6 +3331,48 @@ const handleFinalSave = async (e: React.FormEvent) => {
                 </div>
             ) : (
                 <>
+                    {(() => {
+                        const periodicSummary = getPeriodicOverdueSummary(selectedLoan);
+                        if (!periodicSummary.isPeriodic || periodicSummary.overdueCount <= 1) return null;
+
+                        return (
+                            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl space-y-2.5">
+                                <div className="flex items-center justify-between">
+                                    <span className="text-xs font-black text-amber-900 uppercase flex items-center gap-1.5">
+                                        <AlertTriangle size={15} className="text-amber-600" />
+                                        {periodicSummary.overdueCount} parcelas acumuladas em atraso
+                                    </span>
+                                    <span className="text-xs font-black text-amber-800">
+                                        Total: R$ {formatMoney(periodicSummary.accumulatedTotalWithPenalty)}
+                                    </span>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            setPayCapital(periodicSummary.unitCapital > 0.05 ? periodicSummary.unitCapital.toFixed(2) : '');
+                                            setPayInterest(periodicSummary.unitInterest > 0.05 ? periodicSummary.unitInterest.toFixed(2) : '');
+                                        }}
+                                        className="py-2 px-3 bg-white border border-amber-300 text-amber-900 rounded-lg text-xs font-bold hover:bg-amber-100 transition-colors"
+                                    >
+                                        Pagar 1 Parcela (R$ {formatMoney(periodicSummary.unitTotal)})
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            const totalIntWithPenalty = periodicSummary.accumulatedInterest + periodicSummary.accumulatedPenalty;
+                                            setPayCapital(periodicSummary.accumulatedCapital > 0.05 ? periodicSummary.accumulatedCapital.toFixed(2) : '');
+                                            setPayInterest(totalIntWithPenalty > 0.05 ? totalIntWithPenalty.toFixed(2) : '');
+                                        }}
+                                        className="py-2 px-3 bg-amber-600 text-white rounded-lg text-xs font-black hover:bg-amber-700 transition-colors shadow-sm"
+                                    >
+                                        Quitar {periodicSummary.overdueCount} Atrasadas (R$ {formatMoney(periodicSummary.accumulatedTotalWithPenalty)})
+                                    </button>
+                                </div>
+                            </div>
+                        );
+                    })()}
+
                     <div className="grid grid-cols-2 gap-4">
                         <div>
                             <label className="block text-[10px] font-black uppercase text-slate-500 mb-1">Amortização</label>
@@ -3575,8 +3627,9 @@ const handleFinalSave = async (e: React.FormEvent) => {
                                           }
                                       }
                                       
-                                      if (selectedLoan?.frequency === 'SEMANAL') bestRate *= 4;
-                                      if (selectedLoan?.frequency === 'DIARIO') bestRate *= 30;
+                                      const activeFreq = prev.frequency || selectedLoan?.frequency || 'MENSAL';
+                                      if (activeFreq === 'SEMANAL') bestRate *= 4;
+                                      if (activeFreq === 'DIARIO') bestRate *= 30;
                                       if (bestRate < 0.000001) bestRate = 0;
                                       
                                       return { ...prev, installmentValue: val, interestRate: String(bestRate) };
@@ -3623,16 +3676,18 @@ const handleFinalSave = async (e: React.FormEvent) => {
                                       }
                                   }
                                   
-                                  if (selectedLoan?.frequency === 'SEMANAL') bestRate *= 4;
-                                  if (selectedLoan?.frequency === 'DIARIO') bestRate *= 30;
+                                  const currentEditFreq = editContractData.frequency || selectedLoan?.frequency || 'MENSAL';
+                                  if (currentEditFreq === 'SEMANAL') bestRate *= 4;
+                                  if (currentEditFreq === 'DIARIO') bestRate *= 30;
                                   if (bestRate < 0.000001) bestRate = 0;
                                   
                                   const formattedRate = bestRate;
                                   
                                   setEditContractData((prev: any) => {
                                       let periodRate = formattedRate / 100;
-                                      if (selectedLoan?.frequency === 'SEMANAL') periodRate /= 4;
-                                      if (selectedLoan?.frequency === 'DIARIO') periodRate /= 30;
+                                      const prevFreq = prev.frequency || selectedLoan?.frequency || 'MENSAL';
+                                      if (prevFreq === 'SEMANAL') periodRate /= 4;
+                                      if (prevFreq === 'DIARIO') periodRate /= 30;
                                       
                                       let calcInst = 0;
                                       if (selectedLoan?.interestType === 'SIMPLE') calcInst = cap * periodRate; // 🚀 FIX: Ignora o que já foi pago

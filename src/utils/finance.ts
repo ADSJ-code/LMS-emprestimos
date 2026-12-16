@@ -136,3 +136,98 @@ export const calculateInstallmentBreakdown = (
         total: pmt 
     };
 };
+
+// ============================================================================
+// PEÇAS ISOLADAS DO MOTOR: CICLOS DIÁRIO E SEMANAL (SEM AFETAR O MENSAL)
+// ============================================================================
+export const getPeriodicOverdueSummary = (loan: Loan) => {
+    const freq = loan.frequency || 'MENSAL';
+    const breakdown = calculateInstallmentBreakdown(loan);
+
+    if (freq !== 'DIARIO' && freq !== 'SEMANAL') {
+        return {
+            isPeriodic: false,
+            overdueCount: 1,
+            unitCapital: breakdown.capital,
+            unitInterest: breakdown.interest,
+            unitTotal: breakdown.total,
+            accumulatedCapital: breakdown.capital,
+            accumulatedInterest: breakdown.interest,
+            accumulatedBase: breakdown.total,
+            accumulatedPenalty: 0,
+            accumulatedTotalWithPenalty: breakdown.total
+        };
+    }
+
+    const stepDays = freq === 'DIARIO' ? 1 : 7;
+    const cleanDue = (loan.nextDue || '').split('T')[0];
+    const [y, m, d] = cleanDue.split('-').map(Number);
+    const firstDue = new Date(y, m - 1, d);
+
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+    const maxInstallments = loan.interestType === 'SIMPLE'
+        ? 365
+        : Math.max(1, safeNumber(loan.installments) || 1);
+
+    let overdueCount = 0;
+    let totalPenalty = 0;
+
+    if (firstDue < today && loan.status !== 'Pago' && loan.status !== 'Quitado') {
+        const diffDays = Math.floor((today.getTime() - firstDue.getTime()) / (1000 * 60 * 60 * 24));
+        overdueCount = Math.min(maxInstallments, Math.floor((diffDays - 1) / stepDays) + 1);
+
+        for (let i = 0; i < overdueCount; i++) {
+            const instDate = new Date(y, m - 1, d + (i * stepDays));
+            const instDateStr = `${instDate.getFullYear()}-${String(instDate.getMonth() + 1).padStart(2, '0')}-${String(instDate.getDate()).padStart(2, '0')}`;
+            const overdueVal = calculateOverdueValue(
+                breakdown.total,
+                instDateStr,
+                'Atrasado',
+                safeNumber(loan.fineRate),
+                safeNumber(loan.moraInterestRate),
+                safeNumber(loan.amount)
+            );
+            totalPenalty += Math.max(0, overdueVal - breakdown.total);
+        }
+    }
+
+    const effectiveCount = Math.max(1, overdueCount);
+    const accumulatedCapital = Math.round((breakdown.capital * effectiveCount) * 100) / 100;
+    const accumulatedInterest = Math.round((breakdown.interest * effectiveCount) * 100) / 100;
+    const accumulatedBase = Math.round((breakdown.total * effectiveCount) * 100) / 100;
+    const roundedPenalty = Math.round(totalPenalty * 100) / 100;
+
+    return {
+        isPeriodic: true,
+        overdueCount,
+        unitCapital: breakdown.capital,
+        unitInterest: breakdown.interest,
+        unitTotal: breakdown.total,
+        accumulatedCapital,
+        accumulatedInterest,
+        accumulatedBase,
+        accumulatedPenalty: roundedPenalty,
+        accumulatedTotalWithPenalty: Math.round((accumulatedBase + roundedPenalty) * 100) / 100
+    };
+};
+
+export const advanceDueDateByCycles = (nextDueStr: string, frequency: string, cycles: number): string => {
+    const [y, m, d] = nextDueStr.split('T')[0].split('-').map(Number);
+    const currentDue = new Date(y, m - 1, d);
+    const safeCycles = Math.max(1, cycles);
+
+    if (frequency === 'SEMANAL') {
+        currentDue.setDate(currentDue.getDate() + (7 * safeCycles));
+    } else if (frequency === 'DIARIO') {
+        currentDue.setDate(currentDue.getDate() + (1 * safeCycles));
+    } else {
+        currentDue.setMonth(currentDue.getMonth() + safeCycles);
+    }
+
+    const nextY = currentDue.getFullYear();
+    const nextM = String(currentDue.getMonth() + 1).padStart(2, '0');
+    const nextD = String(currentDue.getDate()).padStart(2, '0');
+    return `${nextY}-${nextM}-${nextD}`;
+};
